@@ -1,3 +1,5 @@
+import { Pool } from "pg"
+import { createHash } from "node:crypto"
 import mongoose from "mongoose"
 import { Readable } from "node:stream"
 import { dbConnect } from "@/lib/mongodb"
@@ -14,6 +16,33 @@ export type HtmlTranscriptDocument = TranscriptDocument & {
   html_file_id: mongoose.mongo.ObjectId
 }
 
+type PostgresDocument = TranscriptDocument & {
+  schema_version: 3
+  storage: "postgresql"
+  sha256: string
+}
+
+let pool: Pool | undefined
+async function queryOne(sql: string, id: string) {
+  if (!pool) {
+    pool = new Pool({
+      connectionString: process.env.TRANSCRIPT_DATABASE_URL,
+      max: 2, connectionTimeoutMillis: 10000, idleTimeoutMillis: 10000,
+      statement_timeout: 30000, allowExitOnIdle: true,
+    })
+    pool.on("error", () => console.error("Idle transcript database connection failed"))
+  }
+  return (await pool.query(sql, [id])).rows[0]
+}
+
+function verifiedResponse(content: Buffer, digest: string, headers: Record<string, string>) {
+  if (createHash("sha256").update(content).digest("hex") !== digest) {
+    throw new Error("Archive integrity check failed")
+  }
+  headers["Content-Length"] = String(content.length)
+  return new Response(new Uint8Array(content), { headers })
+}
+
 async function getDatabase() {
   const connection = await dbConnect()
   const database = connection.connection.db
@@ -22,15 +51,31 @@ async function getDatabase() {
 }
 
 export async function getTranscript(id: string): Promise<TranscriptDocument | null> {
+  const legacyEnabled = Boolean(process.env.MONGODB_URI || process.env.MONGO_URI)
+  let postgresUnavailable = false
+  if (process.env.TRANSCRIPT_DATABASE_URL) {
+    try {
+      const row = await queryOne("SELECT metadata FROM ticket_transcripts WHERE transcript_id=$1", id)
+      if (row) return row.metadata
+      if (!legacyEnabled) return null
+    } catch (error) {
+      if (!legacyEnabled) throw error
+      postgresUnavailable = true
+    }
+  }
   const database = await getDatabase()
-  // Bot transcript IDs are strings, including closed-channel snowflakes.
-  // Native reads preserve the HTML schema and legacy fields without casting.
-  return database.collection<TranscriptDocument>("transcripts").findOne({ _id: id })
+  const legacy = await database.collection<TranscriptDocument>("transcripts").findOne({ _id: id })
+  // An outage cannot establish that the requested transcript does not exist.
+  if (!legacy && postgresUnavailable) throw new Error("PostgreSQL unavailable")
+  return legacy
 }
 
 export function isHtmlTranscript(
   document: TranscriptDocument | null,
-): document is HtmlTranscriptDocument {
+): document is HtmlTranscriptDocument | PostgresDocument {
+  if (document?.storage === "postgresql" && document.schema_version === 3) {
+    return typeof document.sha256 === "string"
+  }
   return document !== null
     && document.schema_version === 2
     && document.storage === "gridfs"
@@ -83,10 +128,6 @@ export async function getHtmlResponse(id: string, download = false): Promise<Res
     if (!isHtmlTranscript(document)) {
       return errorResponse(409, "This legacy transcript has no saved exporter HTML.")
     }
-    const database = await getDatabase()
-    const bucket = new mongoose.mongo.GridFSBucket(database, { bucketName: "transcript_html" })
-    const file = await bucket.find({ _id: document.html_file_id }).next()
-    if (!file) return errorResponse(404, "Transcript HTML not found.")
     const headers: Record<string, string> = {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
@@ -97,6 +138,15 @@ export async function getHtmlResponse(id: string, download = false): Promise<Res
     if (download) {
       headers["Content-Disposition"] = downloadHeader(`transcript-${document.transcript_id || id}.html`)
     }
+    if (document.storage === "postgresql") {
+      const row = await queryOne("SELECT html FROM ticket_transcripts WHERE transcript_id=$1", id)
+      if (!row) return errorResponse(404, "Transcript HTML not found.")
+      return verifiedResponse(row.html, document.sha256, headers)
+    }
+    const database = await getDatabase()
+    const bucket = new mongoose.mongo.GridFSBucket(database, { bucketName: "transcript_html" })
+    const file = await bucket.find({ _id: document.html_file_id }).next()
+    if (!file) return errorResponse(404, "Transcript HTML not found.")
     return streamResponse(bucket, file, headers)
   } catch {
     // Driver exceptions can include the MongoDB URI; never return or log them.
@@ -110,7 +160,34 @@ const INLINE_MEDIA_TYPES = new Set([
   "video/mp4", "video/webm", "video/ogg",
 ])
 
+function assetHeaders(declaredType: unknown, filename: string, id: string, download: boolean) {
+  const mediaType = typeof declaredType === "string"
+    ? declaredType.split(";", 1)[0].trim().toLowerCase() : ""
+  const inlineMedia = INLINE_MEDIA_TYPES.has(mediaType)
+  const headers: Record<string, string> = {
+    "Content-Type": inlineMedia ? mediaType : "application/octet-stream",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+  }
+  if (download || !inlineMedia) {
+    headers["Content-Disposition"] = downloadHeader(filename || `asset-${id}`)
+  }
+  return headers
+}
+
 export async function getAssetResponse(id: string, download = false): Promise<Response> {
+  if (/^[a-f0-9]{32}$/.test(id) && process.env.TRANSCRIPT_DATABASE_URL) {
+    try {
+      const row = await queryOne(
+        "SELECT content, sha256, filename, content_type FROM ticket_assets WHERE asset_id=$1", id)
+      if (!row) return errorResponse(404, "Asset not found.")
+      return verifiedResponse(row.content, row.sha256,
+        assetHeaders(row.content_type, row.filename, id, download))
+    } catch {
+      return errorResponse(503, "Transcript storage is temporarily unavailable. Please retry.")
+    }
+  }
   if (!/^[a-fA-F0-9]{24}$/.test(id)) return errorResponse(404, "Asset not found.")
   try {
     const assetId = new mongoose.mongo.ObjectId(id)
@@ -119,18 +196,7 @@ export async function getAssetResponse(id: string, download = false): Promise<Re
     const file = await bucket.find({ _id: assetId }).next()
     if (!file) return errorResponse(404, "Asset not found.")
     const declaredType: unknown = file.metadata?.content_type ?? file.metadata?.contentType
-    const mediaType = typeof declaredType === "string"
-      ? declaredType.split(";", 1)[0].trim().toLowerCase() : ""
-    const inlineMedia = INLINE_MEDIA_TYPES.has(mediaType)
-    const headers: Record<string, string> = {
-      "Content-Type": inlineMedia ? mediaType : "application/octet-stream",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-    }
-    if (download || !inlineMedia) {
-      headers["Content-Disposition"] = downloadHeader(file.filename || `asset-${id}`)
-    }
+    const headers = assetHeaders(declaredType, file.filename, id, download)
     return streamResponse(bucket, file, headers)
   } catch {
     return errorResponse(503, "Transcript storage is temporarily unavailable. Please retry.")
