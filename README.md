@@ -4,14 +4,19 @@ This Next.js viewer supports ticket transcripts saved by DiscordChatExporterPy a
 
 ## Database configuration
 
-Set these variables in the deployment environment, or in `.env.local` for local development:
+1. Create the PostgreSQL database and configure the Sparked bot with its credentials. Run `python transcript_db.py` if using the separate module, or start the single-file bot to initialize the tables. Confirm the log says `PostgreSQL transcript tables ready`. Avoid closing real tickets during setup.
+2. Set `TRANSCRIPT_DATABASE_URL` in Netlify's server environment to a PostgreSQL URL for the same database. Prefer a read-only role with SELECT on ticket_transcripts and ticket_assets. Use the provider's TLS settings and confirm that Netlify can reach that host. Do not expose this setting to client code or commit credentials.
+3. Keep the existing MongoDB variables below for old links. Deploy to a Netlify preview first and verify MongoDB and PostgreSQL before pointing the existing domain to the new project. With no PostgreSQL URL the existing Mongo-only behavior remains available.
+4. Test /transcript on a test ticket, including an image and the download link. Check an old link before resuming ticket closures.
+
+Required settings for legacy records
 
 ```dotenv
 MONGODB_URI=YOUR_MONGODB_CONNECTION_STRING
 MONGODB_DB_NAME=test
 ```
 
-Use the same MongoDB cluster and database as the ticket bot. `MONGO_URI` is accepted as an alias for `MONGODB_URI`, and `MONGO_DB_NAME` is accepted as an alias for `MONGODB_DB_NAME`. If both forms are set, the `MONGODB_*` value takes priority. The database defaults to `test` when neither database name is set, matching the bot's default.
+Use the original MongoDB cluster and database. `MONGO_URI` is accepted as an alias for `MONGODB_URI`, and `MONGO_DB_NAME` is accepted as an alias for `MONGODB_DB_NAME`. If both forms are set, the `MONGODB_*` value takes priority. The database defaults to `test` when neither database name is set, matching the bot's default.
 
 The database user needs read access to the transcript collections and GridFS buckets. The deployment must be able to reach MongoDB. Keep connection credentials in environment configuration.
 
@@ -41,7 +46,9 @@ No separate Python transcript server is needed. This Next.js application serves 
 
 ## Stored transcripts and routes
 
-New transcript metadata lives in the `transcripts` collection with a string `_id`, `schema_version: 2`, `storage: "gridfs"`, and an `html_file_id`. The complete UTF-8 HTML is stored in the `transcript_html` GridFS bucket; archived attachments are stored in `transcript_assets`. The viewer streams these files rather than rebuilding messages or loading an entire file into memory.
+New records use PostgreSQL ticket_transcripts and ticket_assets with schema version 3. The viewer checks SHA-256 before returning each file and buffers the file in memory. Check hosting response size limits for large attachments. A missing transcript falls back to MongoDB when configured. If PostgreSQL is unreachable, existing MongoDB records can still be served. Unknown IDs return a temporary error during an outage.
+
+Older HTML transcript metadata lives in the `transcripts` collection with a string `_id`, `schema_version: 2`, `storage: "gridfs"`, and an `html_file_id`. The complete UTF-8 HTML is stored in the `transcript_html` GridFS bucket; archived attachments are stored in `transcript_assets`. The viewer streams these files rather than rebuilding messages or loading an entire file into memory.
 
 - `/{id}` displays the exporter's HTML in a full-page frame. Previously saved JSON records with `messages` and `users` arrays retain the legacy viewer.
 - `/api/transcripts/{id}` returns the stored metadata or legacy JSON record.
@@ -58,7 +65,7 @@ Run the offline tests after installing dependencies:
 node --test tests/*.test.cjs
 ```
 
-The same command is available as `npm test` or `bun run test`. Tests use fake MongoDB/GridFS data and do not connect to a live database. They cover both transcript formats, string IDs, connection recovery, byte-preserving streams, downloads, safe asset responses, and stream cancellation.
+The same command is available as `npm test` or `bun run test`. Tests use simulated PostgreSQL and MongoDB/GridFS data and do not connect to a live database. They cover both transcript formats, string IDs, connection recovery, byte-preserving streams, downloads, safe asset responses, and stream cancellation.
 
 After redeployment, open a newly saved transcript using its existing link and check an archived attachment. Then open an older JSON transcript to confirm legacy compatibility. If a new record cannot load, verify that the bot and viewer point to the same cluster and database.
 
